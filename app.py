@@ -64,6 +64,21 @@ class Stop(Exception):
     """Analysis cannot continue."""
 
 
+class Blocked(Exception):
+    """Gemini refused this batch; sending the same text again will not help."""
+
+
+class BadAnswer(Exception):
+    """Gemini's answer could not be read, even after retries."""
+
+
+BLOCKED_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"}
+
+
+def reason_name(value):
+    return getattr(value, "name", str(value or ""))
+
+
 # ---------- Gemini ----------
 
 @st.cache_data(persist="disk", show_spinner=False)
@@ -71,6 +86,7 @@ def analyze(payload, model, system, _keys):
     """Analyze one batch. Only successes are cached; keys are not part of the cache key."""
     key = attempt = 0
     while True:
+        finish = ""
         try:
             client = genai.Client(api_key=_keys[key], http_options=types.HttpOptions(timeout=180_000))
             response = client.models.generate_content(
@@ -82,10 +98,21 @@ def analyze(payload, model, system, _keys):
                     response_schema=Analysis,
                 ),
             )
+            feedback = response.prompt_feedback
+            if feedback and feedback.block_reason:
+                raise Blocked(reason_name(feedback.block_reason))
+            finish = reason_name(response.candidates[0].finish_reason) if response.candidates else ""
+            if finish in BLOCKED_REASONS:
+                raise Blocked(finish)
             return Analysis.model_validate_json(response.text or "").model_dump()
+        except Blocked:
+            raise  # not a network problem, so do not retry
         except ValidationError:
             if attempt >= 2:
-                raise
+                raise BadAnswer(
+                    "the answer was cut off; try a smaller text size per batch" if finish == "MAX_TOKENS"
+                    else f"the answer was invalid (finish reason: {finish or 'none'})"
+                )
             wait = 2
         except errors.APIError as e:
             detail = str(e)
@@ -764,6 +791,7 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
     total = sum(len(job[-1]) for job in jobs)
     done = failed = 0
     paused = False
+    blocked = []  # batches Gemini refused
     seen, entries, counts = set(), [], {"word": 0, "sentence": 0}
     wanted = {
         "word": any(c != "difficult sentences" for c in categories),
@@ -799,11 +827,16 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
             if not is_recovered:
                 try:
                     result = analyze(payload, model, system, keys)
-                except ValidationError:
+                except Blocked as e:
+                    # Finished without a glossary: retrying the same text will not help.
+                    blocked.append(f"chapter {number} batch {j} ({e})")
+                    done += 1
+                    progress.progress((done + failed) / total)
+                    continue
+                except BadAnswer as e:
                     # Not checkpointed, so the next run sends this batch again.
                     warnings.append(
-                        f"Batch {j} of “{title}” failed: Gemini’s answer was invalid. "
-                        "Press Start / Resume to retry it."
+                        f"Batch {j} of “{title}” failed: {e}. Press Start / Resume to retry it."
                     )
                     failed += 1
                     progress.progress((done + failed) / total)
@@ -866,6 +899,12 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
         entries += [(path, root, blocks[i][0], kind, d) for i, kind, d in found]
         if paused:
             break
+
+    if blocked:
+        warnings.append(
+            f"Gemini refused {len(blocked)} batch(es), so that text has no marks or explanations: "
+            f"{', '.join(blocked)}. The rest of the book is not affected."
+        )
 
     changed = {}
     if entries:
