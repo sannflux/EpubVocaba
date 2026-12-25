@@ -82,8 +82,11 @@ def reason_name(value):
 # ---------- Gemini ----------
 
 @st.cache_data(persist="disk", show_spinner=False)
-def analyze(payload, model, system, _keys):
-    """Analyze one batch. Only successes are cached; keys are not part of the cache key."""
+def analyze(payload, model, system, _keys, _unusable):
+    """Analyze one batch. Only successes are cached; keys are not part of the cache key.
+
+    Keys are tried in order. Rejected keys and keys without daily quota go into _unusable.
+    """
     key = attempt = 0
     while True:
         finish = ""
@@ -116,13 +119,16 @@ def analyze(payload, model, system, _keys):
             wait = 2
         except errors.APIError as e:
             detail = str(e)
-            if e.code in (401, 403) or (e.code == 400 and "api key" in detail.lower()):
-                if key + 1 < len(_keys):  # fail over for a rejected key only, never for quota
+            rejected = e.code in (401, 403) or (e.code == 400 and "api key" in detail.lower())
+            if rejected or (e.code == 429 and "PerDay" in detail):
+                _unusable.add(_keys[key])
+                if key + 1 < len(_keys):
                     key += 1
+                    attempt = 0
                     continue
-                raise Stop(f"No usable API key: {e.message}")
-            if e.code == 429 and "PerDay" in detail:
-                raise Stop("The daily quota is used up. Try again after it resets.")
+                if rejected:
+                    raise Stop(f"No usable API key: {e.message}")
+                raise Stop("No key has daily quota left. Try again after it resets.")
             if e.code not in (408, 429, 500, 502, 503, 504) or attempt >= 4:
                 raise Stop(f"Gemini error {e.code}: {e.message}")
             delay = re.search(r"retryDelay\W+(\d+)", detail)
@@ -792,6 +798,7 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
     done = failed = 0
     paused = False
     blocked = []  # batches Gemini refused
+    turn, unusable = 0, set()  # for taking turns between keys
     seen, entries, counts = set(), [], {"word": 0, "sentence": 0}
     wanted = {
         "word": any(c != "difficult sentences" for c in categories),
@@ -825,8 +832,12 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
                     is_recovered = False
 
             if not is_recovered:
+                # Each new batch starts with the next usable key.
+                usable = [k for k in keys if k not in unusable]
+                start = turn % len(usable)
+                turn += 1
                 try:
-                    result = analyze(payload, model, system, keys)
+                    result = analyze(payload, model, system, usable[start:] + usable[:start], unusable)
                 except Blocked as e:
                     # Finished without a glossary: retrying the same text will not help.
                     blocked.append(f"chapter {number} batch {j} ({e})")
@@ -955,9 +966,11 @@ def main():
                               help="Leave empty to use secrets or environment variables.")
         keys = load_keys(typed)
         if keys:
-            first = st.selectbox("Key to use", range(len(keys)),
+            first = st.selectbox("Key to start with", range(len(keys)),
                                  format_func=lambda i: f"Key {i + 1}, ending {keys[i][-4:]}")
             keys = keys[first:] + keys[:first]
+            if len(keys) > 1:
+                st.caption(f"New batches take turns between {len(keys)} keys.")
         else:
             st.warning("Add at least one Gemini API key.")
         model = st.selectbox("Model", MODELS, accept_new_options=True, help="You can type another model ID.")
