@@ -18,13 +18,14 @@ from google.genai import errors, types
 from lxml import etree
 from pydantic import BaseModel, ValidationError
 
-MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium"]
+MODEL = "gemini-3.5-flash-lite"
 CATEGORIES = ["difficult vocabulary", "idioms and expressions", "phrasal verbs", "difficult sentences"]
 SHEETS_FULL, SHEETS_SAVE, SHEETS_OFF = "Recover and save", "Skip recovery (save only)", "Don't use Sheets"
 X = "{http://www.w3.org/1999/xhtml}"
 BLOCKS = {"p", "li", "div", "blockquote", "dd", "td", "figcaption"}
 HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 SKIP = HEADINGS | {"nav", "pre", "code", "aside", "a"}
+NOT_INLINE = BLOCKS | HEADINGS | {"nav", "pre", "aside", "script", "style"}
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 BAD_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 DEFAULT_BATCH_CHARS = 2000
@@ -148,16 +149,30 @@ def local(el):
 
 
 def text_slots(el):
-    """Every piece of text inside el, in reading order, as (node, "text" or "tail")."""
+    """The text belonging to el, in reading order, as (node, "text", "tail" or "break").
+
+    Nested paragraphs are left out, because each of them is a block of its own.
+    """
     if isinstance(el.tag, str):  # not the inside of a comment
         yield el, "text"
     for child in el:
-        yield from text_slots(child)
+        if isinstance(child.tag, str) and local(child) in NOT_INLINE:
+            yield child, "break"  # keeps the words on both sides apart
+        else:
+            yield from text_slots(child)
         yield child, "tail"
 
 
+def slot_text(node, attr):
+    if attr == "break":
+        return "\n"
+    if attr == "text" and node.tag == X + "br":
+        return "\n"  # a line break separates words, even with no space around it
+    return getattr(node, attr) or ""
+
+
 def raw_text(slots):
-    return "".join(getattr(node, attr) or "" for node, attr in slots)
+    return "".join(slot_text(node, attr) for node, attr in slots)
 
 
 def read_opf(book):
@@ -193,12 +208,10 @@ def parse_xhtml(raw):
 
 
 def paragraphs(body):
-    """Innermost text blocks as (element, plain text)."""
+    """Text blocks as (element, its own plain text)."""
     found = []
     for el in body.iter(etree.Element):
         if local(el) not in BLOCKS:
-            continue
-        if any(local(c) in BLOCKS | HEADINGS for c in el.iterdescendants(etree.Element)):
             continue
         if any(local(a) in SKIP for a in [el, *el.iterancestors()]):
             continue
@@ -223,13 +236,14 @@ def make_batches(blocks, max_chars=DEFAULT_BATCH_CHARS):
 
 
 def pattern(phrase):
-    """Whole-phrase regex that tolerates whitespace and quote-style differences."""
-    p = r"\s+".join(map(re.escape, phrase.split()))
+    """Whole-phrase regex that tolerates whitespace, quote-style and soft-hyphen differences."""
+    phrase = phrase.replace("\xad", "")
+    p = r"\s+".join("\xad*".join(map(re.escape, word)) for word in phrase.split())
     p = re.sub("['’‘]", "['’‘]", p)
     p = re.sub('["“”]', '["“”]', p)
-    before = r"(?<!\w)" if phrase.strip()[:1].isalnum() else ""
+    before = r"(?<![\w\xad])" if phrase.strip()[:1].isalnum() else ""
     # a digit may follow, because footnote numbers often touch the text
-    after = r"(?![^\W\d])" if phrase.strip()[-1:].isalnum() else ""
+    after = r"(?!\xad*[^\W\d])" if phrase.strip()[-1:].isalnum() else ""
     return before + p + after
 
 
@@ -259,9 +273,10 @@ def matches(block, phrase):
     for m in re.finditer(pattern(phrase), text, re.I):
         pieces, offset = [], 0
         for node, attr in slots:
-            length = len(getattr(node, attr) or "")
+            length = len(slot_text(node, attr))
             start, end = max(m.start() - offset, 0), min(m.end() - offset, length)
-            if start < end:
+            # line breaks and nested paragraphs have nothing to link
+            if start < end and attr != "break" and getattr(node, attr):
                 pieces.append((node, attr, start, end))
             offset += length
         yield pieces
@@ -666,7 +681,7 @@ class GoogleSheetsCheckpointStore:
         if len(result_json) > 45000:
             raise ValueError(
                 "This batch result is too large for one Google Sheets cell. "
-                "Reduce the text size per batch and resume with the same settings."
+                "Reduce the text size per batch and start again."
             )
         row = [
             run_id,
@@ -973,7 +988,7 @@ def main():
                 st.caption(f"New batches take turns between {len(keys)} keys.")
         else:
             st.warning("Add at least one Gemini API key.")
-        model = st.selectbox("Model", MODELS, accept_new_options=True, help="You can type another model ID.")
+        st.caption(f"Model: {MODEL}")
 
     with st.expander("Google Sheets checkpoint setup"):
         st.write(
@@ -1027,8 +1042,8 @@ def main():
         )
 
     run_id = None
-    if upload and model and categories:
-        run_id = make_run_id(upload.getvalue(), model, categories, limit, batch_chars)
+    if upload and categories:
+        run_id = make_run_id(upload.getvalue(), MODEL, categories, limit, batch_chars)
         try:
             existing_path = checkpoint_path(run_id)
             if os.path.isfile(existing_path):
@@ -1051,7 +1066,7 @@ def main():
             st.warning(f"Could not access the local recovery folder: {e}")
 
     if st.button("Start / Resume processing", type="primary",
-                 disabled=not (upload and keys and categories and model)):
+                 disabled=not (upload and keys and categories)):
         st.session_state.pop("result", None)
         progress, status = st.progress(0.0), st.empty()
         try:
@@ -1059,7 +1074,7 @@ def main():
             if sheets_mode != SHEETS_OFF:
                 sheet_store = GoogleSheetsCheckpointStore.from_streamlit_secrets()
             result = enhance(
-                upload.getvalue(), model, keys, categories, limit, batch_chars,
+                upload.getvalue(), MODEL, keys, categories, limit, batch_chars,
                 progress, status, sheet_store, sheets_mode == SHEETS_SAVE,
                 resume_upload.getvalue() if resume_upload else None, selected,
             )
