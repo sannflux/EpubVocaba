@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from html.entities import name2codepoint
 from urllib.parse import quote, unquote
 
+import requests
 import streamlit as st
 from google import genai
 from google.genai import errors, types
@@ -20,7 +21,7 @@ from pydantic import BaseModel, ValidationError
 
 MODEL = "gemini-3.5-flash-lite"
 CATEGORIES = ["difficult vocabulary", "idioms and expressions", "phrasal verbs", "difficult sentences"]
-SHEETS_FULL, SHEETS_SAVE, SHEETS_OFF = "Recover and save", "Skip recovery (save only)", "Don't use Sheets"
+CLOUD_FULL, CLOUD_SAVE, CLOUD_OFF = "Recover and save", "Skip recovery (save only)", "Don't use Supabase"
 X = "{http://www.w3.org/1999/xhtml}"
 BLOCKS = {"p", "li", "div", "blockquote", "dd", "td", "figcaption"}
 HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
@@ -519,7 +520,7 @@ def chapter_labels(data, batch_chars):
 
 
 def with_retry(call, attempts=5):
-    """Retry a Sheets write on rate limits, server errors and network problems."""
+    """Retry a Supabase request on rate limits, server errors and network problems."""
     for attempt in range(attempts):
         try:
             return call()
@@ -560,154 +561,104 @@ def checkpoint_path(run_id):
     return os.path.join(CHECKPOINT_DIR, f"{run_id}.json")
 
 
-SHEET_HEADERS = [
-    "run_id",
-    "book_sha256",
-    "model",
-    "categories_json",
-    "limit_per_batch",
-    "batch_chars",
-    "batch_key",
-    "chapter_path",
-    "chapter_number",
-    "batch_number",
-    "status",
-    "result_json",
-    "updated_at_utc",
-]
-SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+SUPABASE_TABLE = "epub_checkpoints"
+SUPABASE_SQL = """create table if not exists public.epub_checkpoints (
+  run_id text not null,
+  batch_key text not null,
+  book_sha256 text not null,
+  settings jsonb not null,
+  result jsonb not null,
+  updated_at timestamptz not null default now(),
+  primary key (run_id, batch_key)
+);
+create index if not exists epub_checkpoints_book
+  on public.epub_checkpoints (book_sha256, updated_at desc);
+alter table public.epub_checkpoints enable row level security;
+grant select, insert, update on public.epub_checkpoints to service_role;"""
 
 
-class GoogleSheetsCheckpointStore:
-    """Persistent checkpoint store backed by one Google Sheets worksheet."""
+class SupabaseCheckpointStore:
+    """Persistent checkpoint store in one Supabase table, through its REST API."""
 
-    def __init__(self, worksheet):
-        self.worksheet = worksheet
-        self.row_by_key = {}
-        values = worksheet.get_all_values()
-        nonempty_rows = [row for row in values if any(str(cell).strip() for cell in row)]
-        if not nonempty_rows:
-            worksheet.append_row(SHEET_HEADERS, value_input_option="RAW")
-            values = [SHEET_HEADERS]
-        elif nonempty_rows[0] != SHEET_HEADERS:
-            raise ValueError(
-                "The selected worksheet already contains data with different headers. "
-                "Use an empty tab named Checkpoints, or rename the existing tab and create a new empty Checkpoints tab."
-            )
-
-        # Row numbers are 1-based. The last duplicate row wins, so older data
-        # left by a previous interrupted write cannot override a newer result.
-        for row_number, row in enumerate(values[1:], start=2):
-            if len(row) <= 6:
-                continue
-            run_id, batch_key = row[0].strip(), row[6].strip()
-            if run_id and batch_key:
-                self.row_by_key[(run_id, batch_key)] = row_number
+    def __init__(self, url, key):
+        base = url.rstrip("/").removesuffix("/rest/v1")
+        self.url = f"{base}/rest/v1/{SUPABASE_TABLE}"
+        self.headers = {"apikey": key}
+        if key.startswith("eyJ"):  # an old service_role key also needs this header
+            self.headers["Authorization"] = f"Bearer {key}"
 
     @classmethod
     def from_streamlit_secrets(cls):
-        """Connect using [gcp_service_account] and [google_sheet] in secrets.toml."""
+        """Connect using [supabase] url and key in Streamlit Secrets."""
         try:
-            service_info = dict(st.secrets["gcp_service_account"])
-            sheet_config = dict(st.secrets["google_sheet"])
-        except Exception as exc:
+            url = str(st.secrets["supabase"]["url"]).strip()
+            key = str(st.secrets["supabase"]["key"]).strip()
+        except Exception:
+            url = key = ""
+        if not url or not key:
             raise ValueError(
-                "Google Sheets checkpointing is not configured. Add [gcp_service_account] "
-                "and [google_sheet] to Streamlit Secrets, or choose \"Don't use Sheets\"."
-            ) from exc
-
-        spreadsheet_id = str(sheet_config.get("spreadsheet_id", "")).strip()
-        worksheet_name = str(sheet_config.get("worksheet_name", "Checkpoints")).strip() or "Checkpoints"
-        if not spreadsheet_id:
-            raise ValueError("Set google_sheet.spreadsheet_id in Streamlit Secrets.")
-        if not service_info.get("client_email") or not service_info.get("private_key"):
-            raise ValueError(
-                "The gcp_service_account section must include at least client_email and private_key."
+                "Supabase is not set up. Add [supabase] url and key to Streamlit Secrets, "
+                "or choose \"Don't use Supabase\"."
             )
+        return cls(url, key)
+
+    def request(self, method, params, attempts=5, prefer=None, **kwargs):
+        headers = dict(self.headers, **({"Prefer": prefer} if prefer else {}))
+
+        def call():
+            response = requests.request(
+                method, self.url, params=params, headers=headers, timeout=30, **kwargs
+            )
+            response.raise_for_status()
+            return response
 
         try:
-            import gspread
-            from gspread.exceptions import WorksheetNotFound
-            from google.oauth2.service_account import Credentials
-
-            credentials = Credentials.from_service_account_info(
-                service_info,
-                scopes=SHEETS_SCOPES,
-            )
-            client = gspread.authorize(credentials)
-            spreadsheet = client.open_by_key(spreadsheet_id)
-            try:
-                worksheet = spreadsheet.worksheet(worksheet_name)
-            except WorksheetNotFound:
-                worksheet = spreadsheet.add_worksheet(
-                    title=worksheet_name,
-                    rows=1000,
-                    cols=len(SHEET_HEADERS),
-                )
-            return cls(worksheet)
-        except ValueError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(
-                "Could not connect to Google Sheets. Check that the Sheets API is enabled, "
-                "the service account has been shared on the spreadsheet as an Editor, "
-                "and the spreadsheet ID and credentials are correct. "
-                f"Details: {exc}"
-            ) from exc
+            return with_retry(call, attempts)
+        except requests.HTTPError as e:
+            raise RuntimeError(f"Supabase error {e.response.status_code}: {e.response.text[:300]}") from e
 
     def load_run(self, run_id):
-        """Return completed result JSON objects for one exact run ID."""
-        values = self.worksheet.get_all_values()
-        results = {}
-        for row in values[1:]:
-            if len(row) < len(SHEET_HEADERS):
-                continue
-            if row[0] != run_id or row[10].strip().lower() != "completed":
-                continue
-            batch_key = row[6].strip()
-            if not batch_key or not row[11].strip():
-                continue
-            try:
-                results[batch_key] = json.loads(row[11])
-            except json.JSONDecodeError:
-                # Ignore a damaged cell; that batch will be analyzed again.
-                continue
-        return results
+        """Return completed results for one exact run ID, however many there are."""
+        results, offset = {}, 0
+        while True:
+            rows = self.request("GET", {
+                "run_id": f"eq.{run_id}", "select": "batch_key,result",
+                "order": "batch_key", "limit": 500, "offset": offset,
+            }).json()
+            if not rows:
+                return results
+            results.update((row["batch_key"], row["result"]) for row in rows)
+            offset += len(rows)
 
-    def save(self, run_id, book_sha256, model, categories, limit, batch_chars,
-             batch_key, chapter_path, chapter_number, batch_number, result):
-        """Upsert one completed batch. A successful return means Sheets saved it."""
-        result_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-        if len(result_json) > 45000:
-            raise ValueError(
-                "This batch result is too large for one Google Sheets cell. "
-                "Reduce the text size per batch and start again."
-            )
-        row = [
-            run_id,
-            book_sha256,
-            model,
-            json.dumps(sorted(categories), ensure_ascii=False),
-            str(limit),
-            str(batch_chars),
-            batch_key,
-            chapter_path,
-            str(chapter_number),
-            str(batch_number),
-            "completed",
-            result_json,
-            datetime.now(timezone.utc).isoformat(),
-        ]
-        row_number = self.row_by_key.get((run_id, batch_key))
-        if row_number is None:
-            # A retried append can leave a duplicate row; the last one wins on load.
-            with_retry(lambda: self.worksheet.append_row(row, value_input_option="RAW"))
-        else:
-            with_retry(lambda: self.worksheet.update(
-                range_name=f"A{row_number}:M{row_number}",
-                values=[row],
-                value_input_option="RAW",
-            ))
+    def count(self, run_id):
+        response = self.request(
+            "GET", {"run_id": f"eq.{run_id}", "select": "batch_key", "limit": 1},
+            attempts=1, prefer="count=exact",
+        )
+        return int(response.headers["content-range"].split("/")[-1])
+
+    def last_settings(self, book_sha256):
+        """Settings last used for this book, or None."""
+        rows = self.request("GET", {
+            "book_sha256": f"eq.{book_sha256}", "select": "settings",
+            "order": "updated_at.desc", "limit": 1,
+        }, attempts=1).json()
+        return rows[0]["settings"] if rows else None
+
+    def save(self, run_id, book_sha256, settings, batch_key, result):
+        """Upsert one completed batch. A successful return means Supabase saved it."""
+        self.request(
+            "POST", {"on_conflict": "run_id,batch_key"},
+            prefer="resolution=merge-duplicates,return=minimal",
+            json={
+                "run_id": run_id,
+                "batch_key": batch_key,
+                "book_sha256": book_sha256,
+                "settings": settings,
+                "result": result,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
 
 def read_checkpoint(run_id, imported=None):
@@ -756,12 +707,12 @@ def write_checkpoint(checkpoint, path):
 
 
 def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
-            sheet_store=None, skip_recovery=False, imported_checkpoint=None, selected=()):
+            cloud_store=None, skip_recovery=False, imported_checkpoint=None, selected=()):
     """Return EPUB bytes, metrics, warnings, changed flag, checkpoint and progress.
 
     Every successful batch is checkpointed immediately. A rerun with the same
     EPUB/settings reuses those results and only sends unfinished batches to Gemini.
-    sheet_store=None disables Sheets; skip_recovery=True saves to it without loading.
+    cloud_store=None disables Supabase; skip_recovery=True saves to it without loading.
     selected holds chapter numbers to process; empty means all of them.
     """
     run_id = make_run_id(data, model, categories, limit, batch_chars)
@@ -770,8 +721,8 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
 
     # Merge cloud results into the local/portable checkpoint, unless skipped.
     remote_results = {}
-    if sheet_store and not skip_recovery:
-        remote_results = sheet_store.load_run(run_id)
+    if cloud_store and not skip_recovery:
+        remote_results = cloud_store.load_run(run_id)
     checkpoint["results"].update(remote_results)
     write_checkpoint(checkpoint, saved_path)
 
@@ -877,20 +828,18 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
                 checkpoint["results"][batch_key] = result
                 write_checkpoint(checkpoint, saved_path)
 
-            # Save to Sheets before starting the next batch. When recovery is skipped,
+            # Save to Supabase before starting the next batch. When recovery is skipped,
             # only new results are sent, which avoids a burst of rewrites.
-            if sheet_store and batch_key not in remote_results and not (skip_recovery and is_recovered):
+            if cloud_store and batch_key not in remote_results and not (skip_recovery and is_recovered):
                 try:
-                    sheet_store.save(
-                        run_id, book_sha256, model, categories, limit, batch_chars,
-                        batch_key, path, number, j, result,
-                    )
+                    settings = {"categories": categories, "limit": limit, "batch_chars": batch_chars}
+                    cloud_store.save(run_id, book_sha256, settings, batch_key, result)
                     remote_results[batch_key] = result
                 except Exception as e:
                     warnings.append(
-                        "Paused safely because Google Sheets could not save this batch. "
+                        "Paused safely because Supabase could not save this batch. "
                         "The result is also in the local checkpoint when server storage remains available. "
-                        f"Sheets error: {e}"
+                        f"Supabase error: {e}"
                     )
                     paused = True
                     break
@@ -990,26 +939,54 @@ def main():
             st.warning("Add at least one Gemini API key.")
         st.caption(f"Model: {MODEL}")
 
-    with st.expander("Google Sheets checkpoint setup"):
-        st.write(
-            "Add [gcp_service_account] and [google_sheet] to Streamlit Secrets. "
-            "The app creates the worksheet and column headers automatically when needed. "
-            "Share the spreadsheet with the service account email as an Editor."
-        )
+    with st.expander("Supabase setup"):
+        st.write("1. Run this once in the Supabase SQL Editor:")
+        st.code(SUPABASE_SQL, language="sql")
+        st.write("2. Add this to Streamlit Secrets, using a secret key (never put it on GitHub):")
+        st.code('[supabase]\nurl = "https://YOUR-PROJECT.supabase.co"\nkey = "sb_secret_..."', language="toml")
 
     upload = st.file_uploader("EPUB file", type="epub")
+    cloud_mode = st.radio(
+        "Supabase", [CLOUD_FULL, CLOUD_SAVE, CLOUD_OFF],
+        help="Skipping recovery ignores results already in Supabase. Local and uploaded checkpoints still apply.",
+    )
+    store = None
+    if cloud_mode == CLOUD_OFF:
+        st.info(
+            "Progress is kept only in a local checkpoint, which can be lost when the server restarts. "
+            "Download the recovery checkpoint as a backup."
+        )
+    else:
+        try:
+            store = SupabaseCheckpointStore.from_streamlit_secrets()
+        except ValueError as e:
+            st.error(str(e))
+
+    # A reload resets every widget, so bring back the settings last used for this book.
+    st.session_state.setdefault("categories", list(CATEGORIES))
+    st.session_state.setdefault("limit", 10)
+    st.session_state.setdefault("batch_chars", DEFAULT_BATCH_CHARS)
+    if upload and store and st.session_state.get("restored_for") != upload.file_id:
+        st.session_state.restored_for = upload.file_id
+        try:
+            previous = store.last_settings(hashlib.sha256(upload.getvalue()).hexdigest())
+            if previous:
+                st.session_state.update(previous)
+        except Exception as e:
+            st.warning(f"Couldn’t look for earlier progress in Supabase: {e}")
+
     resume_upload = st.file_uploader(
         "Recovery checkpoint (optional)", type="json",
         help="Usually unnecessary on the same app. Upload a previously downloaded checkpoint to resume on another server or after server storage is reset."
     )
-    categories = st.multiselect("Find", CATEGORIES, default=CATEGORIES)
+    categories = st.multiselect("Find", CATEGORIES, key="categories")
 
     limit = st.slider(
-        "Maximum vocabulary items per batch", 5, 40, 10,
+        "Maximum vocabulary items per batch", 5, 40, key="limit",
         help="Maximum words/expressions returned from EACH batch, not the total for the book."
     )
     batch_chars = st.slider(
-        "Text size per batch (characters)", 2000, 12000, DEFAULT_BATCH_CHARS, 1000,
+        "Text size per batch (characters)", 2000, 12000, step=1000, key="batch_chars",
         help="The EPUB is split into as many batches as needed. There is no fixed maximum batch count."
     )
 
@@ -1026,24 +1003,19 @@ def main():
         except Exception as e:
             st.error(f"Couldn’t read the chapters: {e}")
 
-    sheets_mode = st.radio(
-        "Google Sheets", [SHEETS_FULL, SHEETS_SAVE, SHEETS_OFF],
-        help="Skipping recovery ignores results already in Sheets. Local and uploaded checkpoints still apply.",
-    )
-    if sheets_mode == SHEETS_OFF:
-        st.info(
-            "Progress is kept only in a local checkpoint, which can be lost when the server restarts. "
-            "Download the recovery checkpoint as a backup."
-        )
-    else:
-        st.info(
-            "Each new batch is saved to Google Sheets. To resume from Sheets later, "
-            f"use the same EPUB and settings with \"{SHEETS_FULL}\"."
-        )
-
     run_id = None
     if upload and categories:
         run_id = make_run_id(upload.getvalue(), MODEL, categories, limit, batch_chars)
+        if store and cloud_mode == CLOUD_FULL:
+            try:
+                in_cloud = store.count(run_id)
+                if in_cloud:
+                    st.success(
+                        f"Found {in_cloud} batches saved in Supabase for this EPUB and these settings. "
+                        "Press Start / Resume to continue."
+                    )
+            except Exception as e:
+                st.warning(f"Couldn’t check Supabase: {e}")
         try:
             existing_path = checkpoint_path(run_id)
             if os.path.isfile(existing_path):
@@ -1066,16 +1038,13 @@ def main():
             st.warning(f"Could not access the local recovery folder: {e}")
 
     if st.button("Start / Resume processing", type="primary",
-                 disabled=not (upload and keys and categories)):
+                 disabled=not (upload and keys and categories) or (cloud_mode != CLOUD_OFF and not store)):
         st.session_state.pop("result", None)
         progress, status = st.progress(0.0), st.empty()
         try:
-            sheet_store = None
-            if sheets_mode != SHEETS_OFF:
-                sheet_store = GoogleSheetsCheckpointStore.from_streamlit_secrets()
             result = enhance(
                 upload.getvalue(), MODEL, keys, categories, limit, batch_chars,
-                progress, status, sheet_store, sheets_mode == SHEETS_SAVE,
+                progress, status, store, cloud_mode == CLOUD_SAVE,
                 resume_upload.getvalue() if resume_upload else None, selected,
             )
             st.session_state.result = (upload.file_id, run_id, *result)
