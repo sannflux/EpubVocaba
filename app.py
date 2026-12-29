@@ -182,6 +182,15 @@ def read_opf(book):
     return opf_path, etree.fromstring(book.read(opf_path))
 
 
+def book_title(data):
+    """The EPUB's own title, so the database can list books by name ('' if it has none)."""
+    try:
+        _, opf = read_opf(zipfile.ZipFile(io.BytesIO(data)))
+        return " ".join((opf.findtext(".//{http://purl.org/dc/elements/1.1/}title") or "").split())[:200]
+    except Exception:
+        return ""
+
+
 def read_spine(book):
     """Return chapter paths in reading order."""
     opf_path, opf = read_opf(book)
@@ -718,6 +727,7 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
     run_id = make_run_id(data, model, categories, limit, batch_chars)
     checkpoint, saved_path = read_checkpoint(run_id, imported_checkpoint)
     book_sha256 = hashlib.sha256(data).hexdigest()
+    book_name = book_title(data)  # "title" below is the chapter title
 
     # Merge cloud results into the local/portable checkpoint, unless skipped.
     remote_results = {}
@@ -832,7 +842,7 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
             # only new results are sent, which avoids a burst of rewrites.
             if cloud_store and batch_key not in remote_results and not (skip_recovery and is_recovered):
                 try:
-                    settings = {"categories": categories, "limit": limit, "batch_chars": batch_chars}
+                    settings = {"categories": categories, "limit": limit, "batch_chars": batch_chars, "title": book_name}
                     cloud_store.save(run_id, book_sha256, settings, batch_key, result)
                     remote_results[batch_key] = result
                 except Exception as e:
@@ -971,6 +981,7 @@ def main():
         try:
             previous = store.last_settings(hashlib.sha256(upload.getvalue()).hexdigest())
             if previous:
+                previous.pop("title", None)  # saved for the Vocab App, not a setting
                 st.session_state.update(previous)
         except Exception as e:
             st.warning(f"Couldn’t look for earlier progress in Supabase: {e}")
