@@ -43,8 +43,8 @@ class Word(BaseModel):
     id: int
     text: str
     base: str
+    konteks: str  # before arti: Gemini writes in this order, so arti follows the context
     arti: str
-    konteks: str
     catatan: str
     contoh: str
     contoh_arti: str
@@ -750,11 +750,14 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
         "These limits reset for each batch; they are not limits for the whole chapter or book. "
         "Empty lists are fine.\n"
         "words: id is the paragraph id; text is the exact contiguous wording copied from it; "
-        "base is its dictionary form; arti is a short, natural Indonesian meaning, with a near-synonym "
-        "if that helps; konteks explains in one or two sentences what it means in this passage; "
+        "base is its dictionary form; konteks explains in one or two sentences what it means in this passage; "
+        "arti is the closest everyday Indonesian equivalent of exactly the sense described in konteks, never "
+        "a weaker or different one, and if one word would lose part of that sense give two or three "
+        "(fervent: sungguh-sungguh, berapi-api, not only bersemangat); "
         "catatan is a short tip on nuance, common word pairing, grammar pattern or the literal image behind "
         "an idiom, or an empty string if there is nothing useful; contoh is one new, short, simple English "
-        "sentence using it in the same sense; contoh_arti is the Indonesian translation of contoh.\n"
+        "sentence using it in the same sense; contoh_arti is the Indonesian translation of contoh that "
+        "expresses the word the same way as arti, as far as it sounds natural.\n"
         "sentences: pick long, layered, figurative or grammatically tricky ones; id is the paragraph id; "
         "sentence is copied exactly; terjemahan is a natural Indonesian translation; penjelasan says why it "
         "is hard, breaks it into its parts and states what it really means, in simple words.\n"
