@@ -2,12 +2,15 @@
 import io
 import json
 import hashlib
+import hmac
 import os
 import posixpath
 import re
+import threading
 import time
 import unicodedata
 import zipfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from html.entities import name2codepoint
 from urllib.parse import quote, unquote
@@ -31,6 +34,10 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "met
 BAD_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 DEFAULT_BATCH_CHARS = 2000
 MAX_SENTENCES = 2  # difficult sentences per batch
+BUSY_CODES = (408, 429, 500, 502, 503, 504)
+BUSY_PATIENCE = 15 * 60  # keep retrying a busy Gemini this many seconds before pausing
+MAX_BUSY_DELAY = 60  # longest wait between two tries
+MAX_PARALLEL = 5  # batches sent to Gemini at the same time
 GLOSSARY_PAGE = 200  # entries per glossary file; one huge file is slow on phones
 OPS = "{http://www.idpf.org/2007/ops}"
 NCX = "{http://www.daisy.org/z3986/2005/ncx/}"
@@ -74,6 +81,10 @@ class BadAnswer(Exception):
     """Gemini's answer could not be read, even after retries."""
 
 
+class Cancelled(Exception):
+    """This batch was given up because the run is stopping."""
+
+
 BLOCKED_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"}
 
 
@@ -83,17 +94,28 @@ def reason_name(value):
 
 # ---------- Gemini ----------
 
-@st.cache_data(persist="disk", show_spinner=False)
-def analyze(payload, model, system, _keys, _unusable):
-    """Analyze one batch. Only successes are cached; keys are not part of the cache key.
+def analyze(payload, model, system, keys, unusable, turn=0, stop=None, busy=None):
+    """Analyze one batch. Safe in a worker thread, because it makes no Streamlit calls.
 
-    Keys are tried in order. Rejected keys and keys without daily quota go into _unusable.
+    Keys are tried in turn, starting at `turn`. Rejected keys and keys without daily quota
+    go into `unusable`. When Gemini is busy (high demand, rate limit, server or network
+    trouble) it tries again by itself for up to BUSY_PATIENCE seconds, and notes why in
+    `busy[payload]` while it waits. Setting `stop` ends the waiting.
     """
-    key = attempt = 0
+    stop = stop or threading.Event()
+    busy = {} if busy is None else busy
+    bad = waits = 0
+    busy_since = None
     while True:
-        finish = ""
+        if stop.is_set():
+            raise Cancelled()
+        usable = [k for k in keys if k not in unusable]
+        if not usable:
+            raise Stop("No usable API key is left.")
+        api_key = usable[turn % len(usable)]
+        finish, delay = "", None
         try:
-            client = genai.Client(api_key=_keys[key], http_options=types.HttpOptions(timeout=180_000))
+            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=180_000))
             response = client.models.generate_content(
                 model=model,
                 contents=payload,
@@ -113,34 +135,44 @@ def analyze(payload, model, system, _keys, _unusable):
         except Blocked:
             raise  # not a network problem, so do not retry
         except ValidationError:
-            if attempt >= 2:
+            bad += 1
+            if bad >= 3:
                 raise BadAnswer(
                     "the answer was cut off; try a smaller text size per batch" if finish == "MAX_TOKENS"
                     else f"the answer was invalid (finish reason: {finish or 'none'})"
                 )
-            wait = 2
+            if stop.wait(2):
+                raise Cancelled()
+            continue
         except errors.APIError as e:
             detail = str(e)
             rejected = e.code in (401, 403) or (e.code == 400 and "api key" in detail.lower())
             if rejected or (e.code == 429 and "PerDay" in detail):
-                _unusable.add(_keys[key])
-                if key + 1 < len(_keys):
-                    key += 1
-                    attempt = 0
+                unusable.add(api_key)
+                if any(k not in unusable for k in keys):
                     continue
                 if rejected:
                     raise Stop(f"No usable API key: {e.message}")
                 raise Stop("No key has daily quota left. Try again after it resets.")
-            if e.code not in (408, 429, 500, 502, 503, 504) or attempt >= 4:
+            if e.code not in BUSY_CODES:
                 raise Stop(f"Gemini error {e.code}: {e.message}")
-            delay = re.search(r"retryDelay\W+(\d+)", detail)
-            wait = int(delay[1]) + 1 if delay else 5 * 2**attempt
+            suggested = re.search(r"retryDelay\W+(\d+)", detail)
+            delay = int(suggested[1]) + 1 if suggested else None
+            trouble = f"{e.code}: {e.message}"
         except Exception as e:  # network problems and timeouts
-            if attempt >= 4:
-                raise Stop(f"Could not reach Gemini: {e}")
-            wait = 5 * 2**attempt
-        time.sleep(wait)
-        attempt += 1
+            trouble = f"no answer: {type(e).__name__} {e}"
+
+        busy_since = busy_since or time.monotonic()
+        if time.monotonic() - busy_since >= BUSY_PATIENCE:
+            raise Stop(f"Gemini was still busy after {round(BUSY_PATIENCE / 60)} minutes of retrying ({trouble}).")
+        delay = min(delay or 5 * 2**waits, MAX_BUSY_DELAY)
+        waits += 1
+        turn += 1  # try the next key, if there is one
+        busy[payload] = trouble
+        stopped = stop.wait(delay)
+        busy.pop(payload, None)
+        if stopped:
+            raise Cancelled()
 
 
 # ---------- EPUB ----------
@@ -255,6 +287,59 @@ def pattern(phrase):
     # a digit may follow, because footnote numbers often touch the text
     after = r"(?!\xad*[^\W\d])" if phrase.strip()[-1:].isalnum() else ""
     return before + p + after
+
+
+# Where one sentence ends and the next begins, without splitting at "Mr." or an initial.
+SENTENCE_END = re.compile(
+    r"(?:(?<=[.!?…])|(?<=[.!?…][\"'”’)\]]))"
+    r"(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\bProf\.)"
+    r"(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\b[A-HJ-Z]\.)"
+    r"\s+(?=[\"'“‘(\[]?[A-Z0-9])"
+)
+
+
+def find_paragraph(phrase, wanted, texts):
+    """The id of the paragraph in a batch that holds phrase, or None.
+
+    Gemini sometimes gives the wrong paragraph id, so the whole batch is checked.
+    """
+    if not phrase.split():
+        return None
+    return next((i for i in sorted(texts, key=lambda i: (i != wanted, i))
+                 if re.search(pattern(phrase), texts[i], re.I)), None)
+
+
+def sentence_with(text, phrase, limit=300):
+    """The sentence of text that holds phrase, shortened around it if it is very long."""
+    found = re.search(pattern(phrase), text, re.I)
+    if not found:
+        return ""
+    start, end = 0, len(text)
+    for border in SENTENCE_END.finditer(text):
+        if border.end() <= found.start():
+            start = border.end()
+        elif border.start() >= found.end():
+            end = border.start()
+            break
+    if end - start <= limit:
+        return text[start:end].strip()
+    left = max(found.start() - limit // 2, start)
+    right = min(max(left + limit, found.end()), end)
+    if left > start:  # do not begin or end in the middle of a word
+        space = text.find(" ", left, found.start())
+        left = space + 1 if space >= 0 else left
+    if right < end:
+        space = text.rfind(" ", found.end(), right)
+        right = space if space >= 0 else right
+    return ("…" if left > start else "") + text[left:right].strip() + ("…" if right < end else "")
+
+
+def add_book_sentences(result, batch):
+    """Note the book's sentence for every word; the Vocab App puts it on the card."""
+    texts = {p["id"]: p["text"] for p in batch}
+    for word in result["words"]:
+        hit = find_paragraph(word["text"], word["id"], texts)
+        word["kalimat"] = "" if hit is None else sentence_with(texts[hit], word["text"])
 
 
 def add(parent, tag, text=None, **attrs):
@@ -463,7 +548,8 @@ def build_glossary(book, entries):
                 add(body, "h2", initial(d["base"]), id=letter_id(initial(d["base"])))
             box = add(body, "div", id=item["target"], style="margin:0 0 1.5em")
             if item["kind"] == "word":
-                add(add(box, "p"), "strong", d["base"])
+                hidden = {"title": d["kalimat"]} if d.get("kalimat") else {}
+                add(add(box, "p"), "strong", d["base"], **hidden)
                 fields = (("Arti", d["arti"]), ("Dalam konteks ini", d["konteks"]),
                           ("Catatan", d["catatan"]), ("Contoh", d["contoh"]))
             else:
@@ -716,13 +802,16 @@ def write_checkpoint(checkpoint, path):
 
 
 def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
-            cloud_store=None, skip_recovery=False, imported_checkpoint=None, selected=()):
+            cloud_store=None, skip_recovery=False, imported_checkpoint=None, selected=(),
+            parallel=1, known=frozenset()):
     """Return EPUB bytes, metrics, warnings, changed flag, checkpoint and progress.
 
     Every successful batch is checkpointed immediately. A rerun with the same
     EPUB/settings reuses those results and only sends unfinished batches to Gemini.
     cloud_store=None disables Supabase; skip_recovery=True saves to it without loading.
     selected holds chapter numbers to process; empty means all of them.
+    parallel batches go to Gemini at the same time. known holds word_key() values of
+    words to leave out of the glossary.
     """
     run_id = make_run_id(data, model, categories, limit, batch_chars)
     checkpoint, saved_path = read_checkpoint(run_id, imported_checkpoint)
@@ -775,119 +864,161 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
 
     total = sum(len(job[-1]) for job in jobs)
     done = failed = 0
-    paused = False
+    paused = cloud_down = False
     blocked = []  # batches Gemini refused
-    turn, unusable = 0, set()  # for taking turns between keys
-    seen, entries, counts = set(), [], {"word": 0, "sentence": 0}
+    unusable = set()  # keys that were rejected or have no quota left today
+    results = {}  # batch key -> finished analysis
+    waiting = []  # batches that still need Gemini, in reading order
+
+    def key_of(path, j, payload):
+        return hashlib.sha256(f"{path}\0{j}\0{payload}".encode("utf-8")).hexdigest()
+
+    def in_cloud(batch_key, result):
+        """Make sure Supabase has this result. False if it has nothing for this batch."""
+        nonlocal cloud_down, paused
+        if not cloud_down and remote_results.get(batch_key) != result:
+            try:
+                settings = {"categories": categories, "limit": limit, "batch_chars": batch_chars, "title": book_name}
+                cloud_store.save(run_id, book_sha256, settings, batch_key, result)
+                remote_results[batch_key] = result
+            except Exception as e:
+                cloud_down = True
+                warnings.append(
+                    "Supabase could not save, so press Start / Resume again later. "
+                    "Finished batches are also in the local checkpoint while the server keeps it. "
+                    f"Supabase error: {e}"
+                )
+        if batch_key in remote_results:
+            return True
+        paused = True
+        return False
+
+    # 1. Take what is already saved.
+    for number, path, title, root, body, blocks, batches in jobs:
+        for j, batch in enumerate(batches, 1):
+            payload = json.dumps(batch, ensure_ascii=False)
+            batch_key = key_of(path, j, payload)
+            result = None
+            if batch_key in checkpoint["results"]:
+                try:
+                    result = Analysis.model_validate(checkpoint["results"][batch_key]).model_dump()
+                except ValidationError:
+                    # Discard a corrupt entry and analyze this batch again.
+                    del checkpoint["results"][batch_key]
+                    remote_results.pop(batch_key, None)
+            if result is None:
+                waiting.append((number, title, j, batch_key, batch, payload))
+                continue
+            add_book_sentences(result, batch)
+            results[batch_key] = checkpoint["results"][batch_key] = result
+            status.info(f"Reading saved batches: {len(results)} so far.")
+            # Also updates batches saved before the book's sentences were kept. When
+            # recovery is skipped nothing old is sent, which avoids a burst of rewrites.
+            if cloud_store and not skip_recovery and not in_cloud(batch_key, result):
+                continue
+            done += 1
+            progress.progress(done / total)
+
+    # 2. Send the rest to Gemini, a few at a time.
+    if waiting and not (paused or cloud_down):
+        stop, busy = threading.Event(), {}
+        pool = ThreadPoolExecutor(max_workers=max(1, parallel))
+        futures = {}
+        try:
+            for turn, task in enumerate(waiting):  # each batch starts with the next key
+                futures[pool.submit(analyze, task[-1], model, system, keys, unusable, turn, stop, busy)] = task
+            while futures:
+                finished, _ = wait(futures, timeout=1, return_when=FIRST_COMPLETED)
+                for future in sorted(finished, key=lambda f: futures[f][:3]):
+                    number, title, j, batch_key, batch, _ = futures.pop(future)
+                    if future.cancelled():
+                        continue
+                    try:
+                        result = future.result()
+                    except Cancelled:
+                        continue
+                    except Blocked as e:
+                        # Finished without a glossary: retrying the same text will not help.
+                        blocked.append(f"chapter {number} batch {j} ({e})")
+                        done += 1
+                        continue
+                    except BadAnswer as e:
+                        # Not checkpointed, so the next run sends this batch again.
+                        warnings.append(f"Batch {j} of “{title}” failed: {e}. Press Start / Resume to retry it.")
+                        failed += 1
+                        continue
+                    except Stop as e:
+                        if not paused:
+                            warnings.append(
+                                f"Paused safely. {e} Completed batches are in the checkpoint. "
+                                "Press Start / Resume later to continue."
+                            )
+                        paused = True
+                        continue
+                    add_book_sentences(result, batch)
+                    results[batch_key] = checkpoint["results"][batch_key] = result
+                    write_checkpoint(checkpoint, saved_path)
+                    if cloud_store and not in_cloud(batch_key, result):
+                        continue
+                    done += 1
+                if paused and not stop.is_set():  # let running requests finish, start no new ones
+                    stop.set()
+                    for future in futures:
+                        future.cancel()
+                progress.progress((done + failed) / total)
+                if futures:
+                    number, title = min(task[:3] for task in futures.values())[:2]
+                    found = sum(len(r["words"]) for r in results.values())
+                    message = (
+                        f"Chapter {number} of {len(chapters)}: {title}\n\n"
+                        f"{done} of {total} batches completed, up to {parallel} at a time. "
+                        f"Found {found} words/expressions so far."
+                    )
+                    reasons = list(busy.copy().values())
+                    if reasons:
+                        message += (f"\n\n⏳ Gemini is busy ({reasons[0][:120]}). "
+                                    "Trying again by itself, no need to press anything.")
+                    status.info(message)
+        finally:  # also when the page is rerun or closed
+            stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    # 3. Build the glossary in reading order.
+    seen, entries, counts, skipped = set(), [], {"word": 0, "sentence": 0}, 0
     wanted = {
         "word": any(c != "difficult sentences" for c in categories),
         "sentence": "difficult sentences" in categories,
     }
-
     for number, path, title, root, body, blocks, batches in jobs:
         found = []
-
         for j, batch in enumerate(batches, 1):
-            payload = json.dumps(batch, ensure_ascii=False)
-            batch_key = hashlib.sha256(
-                f"{path}\0{j}\0{payload}".encode("utf-8")
-            ).hexdigest()
-            is_recovered = batch_key in checkpoint["results"]
-            status.info(
-                f"Chapter {number} of {len(chapters)}: {title}\n\n"
-                f"Batch {j} of {len(batches)} in this chapter. "
-                f"Overall progress: {done} of {total} batches completed.\n\n"
-                f"Recovered {len(checkpoint['results'])} saved batches. "
-                f"Found {counts['word']} words/expressions and {counts['sentence']} sentences."
-            )
-
-            if is_recovered:
-                try:
-                    result = Analysis.model_validate(checkpoint["results"][batch_key]).model_dump()
-                except ValidationError:
-                    # Discard corrupt entry and analyze this batch again.
-                    del checkpoint["results"][batch_key]
-                    remote_results.pop(batch_key, None)
-                    is_recovered = False
-
-            if not is_recovered:
-                # Each new batch starts with the next usable key.
-                usable = [k for k in keys if k not in unusable]
-                start = turn % len(usable)
-                turn += 1
-                try:
-                    result = analyze(payload, model, system, usable[start:] + usable[:start], unusable)
-                except Blocked as e:
-                    # Finished without a glossary: retrying the same text will not help.
-                    blocked.append(f"chapter {number} batch {j} ({e})")
-                    done += 1
-                    progress.progress((done + failed) / total)
-                    continue
-                except BadAnswer as e:
-                    # Not checkpointed, so the next run sends this batch again.
-                    warnings.append(
-                        f"Batch {j} of “{title}” failed: {e}. Press Start / Resume to retry it."
-                    )
-                    failed += 1
-                    progress.progress((done + failed) / total)
-                    continue
-                except Stop as e:
-                    warnings.append(
-                        f"Paused safely. {e} Completed batches are in the checkpoint. "
-                        "Press Start / Resume later to continue."
-                    )
-                    paused = True
-                    break
-                checkpoint["results"][batch_key] = result
-                write_checkpoint(checkpoint, saved_path)
-
-            # Save to Supabase before starting the next batch. When recovery is skipped,
-            # only new results are sent, which avoids a burst of rewrites.
-            if cloud_store and batch_key not in remote_results and not (skip_recovery and is_recovered):
-                try:
-                    settings = {"categories": categories, "limit": limit, "batch_chars": batch_chars, "title": book_name}
-                    cloud_store.save(run_id, book_sha256, settings, batch_key, result)
-                    remote_results[batch_key] = result
-                except Exception as e:
-                    warnings.append(
-                        "Paused safely because Supabase could not save this batch. "
-                        "The result is also in the local checkpoint when server storage remains available. "
-                        f"Supabase error: {e}"
-                    )
-                    paused = True
-                    break
-
-            ids = {paragraph["id"] for paragraph in batch}
+            result = results.get(key_of(path, j, json.dumps(batch, ensure_ascii=False)))
+            if not result:
+                continue
+            texts = {paragraph["id"]: paragraph["text"] for paragraph in batch}
             for kind, field in (("word", "text"), ("sentence", "sentence")):
                 for raw in result[kind + "s"] if wanted[kind] else []:
                     d = {k: BAD_XML.sub("", v) if isinstance(v, str) else v for k, v in raw.items()}
                     if kind == "word":
                         d["base"] = d["base"].strip() or d["text"]
-                    hit = None
-                    if d[field].split():
-                        # Gemini sometimes gives the wrong paragraph id, so check the whole batch.
-                        hit = next(
-                            (i for i in sorted(ids, key=lambda i: (i != d["id"], i))
-                             if re.search(pattern(d[field]), blocks[i][1], re.I)),
-                            None,
-                        )
+                    hit = find_paragraph(d[field], d["id"], texts)
                     name = (
                         kind,
                         " ".join(d["base" if kind == "word" else "sentence"].lower().split()),
                     )
-                    if hit is not None and name not in seen:
-                        seen.add(name)
-                        counts[kind] += 1
-                        found.append((hit, kind, d))
-
-            done += 1
-            progress.progress((done + failed) / total)
-
+                    if hit is None or name in seen:
+                        continue
+                    seen.add(name)
+                    if kind == "word" and {word_key(d["base"]), word_key(d["text"])} & known:
+                        skipped += 1
+                        continue
+                    counts[kind] += 1
+                    found.append((hit, kind, d))
         found.sort(key=lambda e: e[0])
         entries += [(path, root, blocks[i][0], kind, d) for i, kind, d in found]
-        if paused:
-            break
 
+    if skipped:
+        warnings.append(f"{skipped} word(s) were left out because they are already in your Lite Vocab sheet.")
     if blocked:
         warnings.append(
             f"Gemini refused {len(blocked)} batch(es), so that text has no marks or explanations: "
@@ -916,7 +1047,57 @@ def enhance(data, model, keys, categories, limit, batch_chars, progress, status,
     return out.getvalue(), counts, warnings, bool(changed), checkpoint_bytes, done, total, complete
 
 
+# ---------- Lite Vocab sheet (optional) ----------
+
+def word_key(text):
+    """Compare words ignoring case, extra spaces and a leading a/an/the/to."""
+    text = " ".join(str(text).replace("’", "'").lower().split())
+    return re.sub(r"^(?:a|an|the|to) (?=\S)", "", text)
+
+
+def vocab_sheet_secrets():
+    """(spreadsheet id, service account) copied from Lite Vocab's Secrets, or None."""
+    try:
+        spreadsheet = str(st.secrets["SPREADSHEET_ID"]).strip()
+        account = dict(st.secrets["gcp_service_account"])
+    except Exception:
+        return None
+    return (spreadsheet, account) if spreadsheet and account else None
+
+
+def load_known_words():
+    import gspread  # only needed for this option
+
+    spreadsheet, account = vocab_sheet_secrets()
+    sheet = gspread.service_account_from_dict(account).open_by_key(spreadsheet).worksheet("vocabulary")
+    return frozenset(word_key(v) for v in sheet.col_values(1)[1:] if str(v).strip())
+
+
 # ---------- Interface ----------
+
+def app_password():
+    try:
+        return str(st.secrets.get("APP_PASSWORD", ""))
+    except Exception:  # no secrets file
+        return ""
+
+
+def require_password():
+    """Stop here, before anything else is shown, until the password is typed."""
+    password = app_password()
+    if not password or st.session_state.get("unlocked"):
+        return
+    st.title("📖 EPUB Enhancer")
+    with st.form("login"):
+        typed = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Open", type="primary")
+    if submitted:
+        if hmac.compare_digest(typed.encode(), password.encode()):
+            st.session_state.unlocked = True
+            st.rerun()
+        time.sleep(2)  # slows down guessing
+        st.error("Wrong password.")
+    st.stop()
 
 def load_keys(typed):
     values = [typed]
@@ -931,7 +1112,10 @@ def load_keys(typed):
 
 def main():
     st.set_page_config(page_title="EPUB Enhancer", page_icon="📖")
+    require_password()
     st.title("EPUB Enhancer")
+    if not app_password():
+        st.warning("No APP_PASSWORD in Secrets: anyone with the link can use your Gemini keys.")
     st.write(
         "Add an Indonesian glossary to the end of an English EPUB, "
         "with marked words that link to it and back. "
@@ -1004,6 +1188,20 @@ def main():
         help="The EPUB is split into as many batches as needed. There is no fixed maximum batch count."
     )
 
+    parallel = st.slider(
+        "Batches at the same time", 1, MAX_PARALLEL, 3,
+        help="Higher is faster. Gemini counts its limits per Google project, so keys from the same "
+             "project share them. If Gemini says it is busy often, lower this."
+    )
+    sheet_ready = vocab_sheet_secrets() is not None
+    skip_known = st.checkbox(
+        "Skip words already in my Lite Vocab sheet", disabled=not sheet_ready,
+        help="Those words get no mark and no glossary entry."
+    ) and sheet_ready
+    if not sheet_ready:
+        st.caption("To use this, copy SPREADSHEET_ID (top of Secrets) and [gcp_service_account] "
+                   "(bottom) from Lite Vocab's Secrets into this app's Secrets.")
+
     selected = []
     if upload:
         try:
@@ -1056,10 +1254,20 @@ def main():
         st.session_state.pop("result", None)
         progress, status = st.progress(0.0), st.empty()
         try:
+            known = frozenset()
+            if skip_known:
+                try:
+                    known = load_known_words()
+                except Exception as e:
+                    raise RuntimeError(
+                        f"the Lite Vocab sheet could not be read ({type(e).__name__}: {e}). "
+                        "Share it with the service account, or untick “Skip words”."
+                    )
             result = enhance(
                 upload.getvalue(), MODEL, keys, categories, limit, batch_chars,
                 progress, status, store, cloud_mode == CLOUD_SAVE,
                 resume_upload.getvalue() if resume_upload else None, selected,
+                parallel, known,
             )
             st.session_state.result = (upload.file_id, run_id, *result)
             status.empty()
